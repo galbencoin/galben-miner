@@ -91,6 +91,19 @@ impl Challenge {
         }
     }
 
+    // Portable byte representation for the OpenCL kernel. All lanes are
+    // little-endian, while the nonce and target retain protocol byte order.
+    pub fn device_input(&self, nonce: u128) -> [u8; 352] {
+        let mut input = [0; 352];
+        for (word, lane) in input[..200].chunks_exact_mut(8).zip(self.state) {
+            word.copy_from_slice(&lane.to_le_bytes());
+        }
+        input[200..272].copy_from_slice(&self.tail);
+        input[272..336].copy_from_slice(&self.target);
+        input[336..].copy_from_slice(&nonce.to_be_bytes());
+        input
+    }
+
     pub fn digest(&self, nonce: u128) -> [u8; 64] {
         let mut state = self.state;
         let mut tail = self.tail;

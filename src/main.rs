@@ -1,3 +1,4 @@
+mod opencl;
 mod pow;
 
 use pow::{CHALLENGE_SIZE, Challenge};
@@ -113,6 +114,60 @@ impl Search {
         Ok(search)
     }
 
+    fn start_gpu(
+        id: u64,
+        bytes: &[u8; CHALLENGE_SIZE],
+        gpu: Arc<Mutex<opencl::Gpu>>,
+    ) -> io::Result<Self> {
+        let challenge = Challenge::new(bytes);
+        let mut search = Self {
+            id,
+            stopped: Arc::new(AtomicBool::new(false)),
+            hashes: Arc::new(AtomicU64::new(0)),
+            winner: Arc::new(Mutex::new(None)),
+            threads: Vec::new(),
+            report: Instant::now(),
+        };
+        let (stopped, hashes, winner) = (
+            Arc::clone(&search.stopped),
+            Arc::clone(&search.hashes),
+            Arc::clone(&search.winner),
+        );
+        let handle = thread::Builder::new().spawn(move || {
+            let mut gpu = gpu.lock().unwrap();
+            let mut start = 0u128;
+            while !stopped.load(Ordering::Relaxed) {
+                let count = (u128::MAX - start).min(opencl::BATCH as u128 - 1) as usize + 1;
+                let flags = match gpu.batch(&challenge, start, count) {
+                    Ok(flags) => flags,
+                    Err(e) => {
+                        eprintln!("OpenCL search failed: {e}");
+                        return;
+                    }
+                };
+                hashes.fetch_add(count as u64, Ordering::Relaxed);
+                if let Some(index) = flags.iter().position(|x| *x == 1) {
+                    let nonce = start + index as u128;
+                    if !challenge.qualifies(nonce) {
+                        eprintln!("OpenCL proof failed CPU verification");
+                        return;
+                    }
+                    let mut result = winner.lock().unwrap();
+                    if !stopped.swap(true, Ordering::Relaxed) {
+                        *result = Some(nonce);
+                    }
+                    return;
+                }
+                let Some(next) = start.checked_add(count as u128) else {
+                    return;
+                };
+                start = next;
+            }
+        })?;
+        search.threads.push(handle);
+        Ok(search)
+    }
+
     fn stop(&mut self) -> bool {
         self.stopped.store(true, Ordering::Relaxed);
         let mut ok = true;
@@ -129,32 +184,101 @@ impl Drop for Search {
     }
 }
 
-fn threads(args: impl Iterator<Item = String>) -> Result<usize, u8> {
+#[derive(Debug, PartialEq, Eq)]
+struct Preferences {
+    backend: String,
+    threads: usize,
+    device: Option<u32>,
+}
+
+fn preferences(args: impl Iterator<Item = String>) -> Result<Preferences, u8> {
     let mut args = args;
     let mut backend = None;
     let mut count = None;
+    let mut device = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--backend" if backend.is_none() => backend = Some(args.next().ok_or(1u8)?),
             "--threads" if count.is_none() => {
                 count = Some(args.next().ok_or(1u8)?.parse::<usize>().map_err(|_| 1u8)?)
             }
+            "--device" if device.is_none() => {
+                let raw = args.next().ok_or(1u8)?;
+                if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(1);
+                }
+                device = Some(raw.parse::<u32>().map_err(|_| 1u8)?);
+            }
             _ => return Err(1),
         }
     }
-    if !matches!(backend.as_deref().unwrap_or("auto"), "auto" | "cpu") {
+    let backend = backend.unwrap_or_else(|| "auto".into());
+    if !matches!(backend.as_str(), "auto" | "cpu" | "gpu") {
         return Err(2);
     }
-    match count.unwrap_or(0) {
-        0 => Ok(thread::available_parallelism()
+    if backend == "cpu" && device.is_some() {
+        return Err(1);
+    }
+    let threads = match count.unwrap_or(0) {
+        0 => thread::available_parallelism()
             .map_or(1, usize::from)
-            .min(MAX_THREADS)),
-        n if n <= MAX_THREADS => Ok(n),
-        _ => Err(1),
+            .min(MAX_THREADS),
+        n if n <= MAX_THREADS => n,
+        _ => return Err(1),
+    };
+    Ok(Preferences {
+        backend,
+        threads,
+        device,
+    })
+}
+
+enum Backend {
+    Cpu(usize),
+    Gpu(Arc<Mutex<opencl::Gpu>>),
+}
+
+impl Backend {
+    fn select(prefs: Preferences) -> Result<Self, u8> {
+        Self::select_with(prefs, opencl::Gpu::select)
+    }
+
+    fn select_with(
+        prefs: Preferences,
+        select: impl FnOnce(Option<u32>) -> Result<opencl::Gpu, String>,
+    ) -> Result<Self, u8> {
+        if prefs.backend == "cpu" {
+            return Ok(Self::Cpu(prefs.threads));
+        }
+        match select(prefs.device) {
+            Ok(gpu) => Ok(Self::Gpu(Arc::new(Mutex::new(gpu)))),
+            Err(e) => {
+                eprintln!("OpenCL backend unavailable: {e}");
+                if prefs.backend == "auto" && prefs.device.is_none() {
+                    Ok(Self::Cpu(prefs.threads))
+                } else {
+                    Err(2)
+                }
+            }
+        }
+    }
+
+    fn capability(&self) -> u8 {
+        match self {
+            Self::Cpu(_) => 1,
+            Self::Gpu(_) => 2,
+        }
+    }
+
+    fn start(&self, id: u64, bytes: &[u8; CHALLENGE_SIZE]) -> io::Result<Search> {
+        match self {
+            Self::Cpu(count) => Search::start(id, bytes, *count),
+            Self::Gpu(gpu) => Search::start_gpu(id, bytes, Arc::clone(gpu)),
+        }
     }
 }
 
-fn session(w: &mut impl Write, count: Result<usize, u8>) -> Result<(), u8> {
+fn session(w: &mut impl Write, prefs: Result<Preferences, u8>) -> Result<(), u8> {
     // Only this thread writes stdout. The input thread may block on stdin;
     // returning from main ends the process after all search threads join.
     let (tx, rx) = mpsc::sync_channel(8);
@@ -176,8 +300,8 @@ fn session(w: &mut impl Write, count: Result<usize, u8>) -> Result<(), u8> {
         Ok(Ok(None)) => return Ok(()),
         _ => return Err(1),
     }
-    let count = count?;
-    send(w, 2, 0, &[1]).map_err(|_| 3u8)?;
+    let backend = Backend::select(prefs?)?;
+    send(w, 2, 0, &[backend.capability()]).map_err(|_| 3u8)?;
     let mut active: Option<Search> = None;
     let mut last = 0;
     loop {
@@ -191,7 +315,8 @@ fn session(w: &mut impl Write, count: Result<usize, u8>) -> Result<(), u8> {
                 3 if active.is_none() && frame.id > last => {
                     last = frame.id;
                     active = Some(
-                        Search::start(last, frame.data.as_slice().try_into().unwrap(), count)
+                        backend
+                            .start(last, frame.data.as_slice().try_into().unwrap())
                             .map_err(|_| 3u8)?,
                     );
                 }
@@ -237,9 +362,18 @@ fn session(w: &mut impl Write, count: Result<usize, u8>) -> Result<(), u8> {
 }
 
 fn main() -> std::process::ExitCode {
-    let count = threads(std::env::args().skip(1));
+    if std::env::args().skip(1).eq(["--list-devices"]) {
+        return match opencl::list() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    let prefs = preferences(std::env::args().skip(1));
     let mut w = io::stdout().lock();
-    match session(&mut w, count) {
+    match session(&mut w, prefs) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(code) => {
             let _ = send(&mut w, 7, 0, &[code]);
@@ -265,23 +399,42 @@ mod tests {
     }
 
     #[test]
-    fn preferences() {
+    fn preferences_and_fallback() {
+        let parse = |args: &[&str]| super::preferences(args.iter().map(|s| s.to_string()));
         assert_eq!(
-            threads(
-                ["--backend", "cpu", "--threads", "2"]
-                    .map(str::to_owned)
-                    .into_iter()
-            ),
-            Ok(2)
+            parse(&["--backend", "cpu", "--threads", "2"])
+                .unwrap()
+                .threads,
+            2
         );
+        assert_eq!(parse(&["--backend", "unknown"]), Err(2));
+        assert_eq!(parse(&["--threads", "257"]), Err(1));
+        assert_eq!(parse(&["--backend", "cpu", "--device", "0"]), Err(1));
+        assert_eq!(parse(&["--device", "-1"]), Err(1));
+        assert_eq!(parse(&["--device", "4294967296"]), Err(1));
+        assert_eq!(parse(&["--device", "0"]).unwrap().device, Some(0));
+        let missing = |_| Err("no device".into());
         assert_eq!(
-            threads(["--backend", "gpu"].map(str::to_owned).into_iter()),
+            Backend::select_with(parse(&[]).unwrap(), missing)
+                .unwrap()
+                .capability(),
+            1
+        );
+        assert!(matches!(
+            Backend::select_with(parse(&["--backend", "gpu"]).unwrap(), missing),
             Err(2)
-        );
+        ));
+        assert!(matches!(
+            Backend::select_with(parse(&["--device", "0"]).unwrap(), missing),
+            Err(2)
+        ));
         assert_eq!(
-            threads(["--threads", "257"].map(str::to_owned).into_iter()),
-            Err(1)
+            Backend::select_with(parse(&["--backend", "cpu"]).unwrap(), |_| panic!(
+                "CPU must not load GPU"
+            ))
+            .unwrap()
+            .capability(),
+            1
         );
-        assert!(threads(std::iter::empty()).unwrap() > 0);
     }
 }

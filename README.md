@@ -1,4 +1,4 @@
-# Galben CPU miner
+# Galben CPU and OpenCL miner
 
 The miner is a standalone Rust executable for the Galben local miner
 protocol v1 (see `galben-daemon/MINER-PROTOCOL.md`). It has no network,
@@ -29,12 +29,56 @@ Replace the payout placeholder with a canonical Galben address. Use
 matching testnet consensus settings on each node. See the daemon README
 for the isolated genesis exception and bootstrap instructions.
 
-The daemon forwards `--backend auto|cpu` and `--threads N` to the
-worker. Both backends select CPU only. Zero (the default) uses Rust's
-available parallelism, capped at 256; explicitly select 1–256 threads
-to override it. The worker partitions the uint128 nonce space into
-disjoint strides. It stops all threads on solution, cancellation,
-shutdown or stdin EOF. There is no GPU backend.
+The daemon forwards `--backend auto|cpu|gpu`, `--threads N` and optionally
+`--device INDEX` to the worker. CPU thread count 0 (default) uses available
+parallelism, capped at 256; 1–256 explicitly overrides it. The CPU worker
+partitions the uint128 nonce space into disjoint strides. The GPU worker
+uses disjoint batches of at most 4096 consecutive nonces and never wraps.
+
+## OpenCL devices
+
+The first GPU backend uses OpenCL C 1.2. The miner loads the system OpenCL
+runtime only when needed (`libOpenCL.so.1` on Linux, system
+`OpenCL.dll` on Windows). It requires a GPU device with a compatible vendor
+driver, compiler and 64-bit integer support. No crates or OpenCL SDK are
+needed to build the worker. Other platforms retain CPU operation;
+macOS OpenCL is deprecated and is not targeted by this implementation.
+
+List GPU indices and names independently of the daemon:
+
+```sh
+./target/release/galben-miner --list-devices
+```
+
+This diagnostic writes names and zero-based indices to stderr, not to
+the binary stream. Enumeration order depends on installed drivers; list
+again after changing hardware or drivers. Only OpenCL GPU devices are
+listed; some may fail initialization or the kernel self-test. Request a
+specific one with:
+
+```sh
+./galbend-testnet --mining --miner-path ../galben-miner/target/release/galben-miner \
+  --mining-address PAYOUT_ADDRESS --miner-backend gpu --miner-device 0
+```
+
+* `cpu`: does not load OpenCL.
+* `gpu`: requires a usable GPU, selecting the first usable enumerated
+  device if no index is specified.
+* `auto`: tries GPUs in enumeration order; falls back to CPU if none
+  initialize successfully and no device index was specified.
+* `--miner-device`: explicit index with auto or gpu; failure is fatal,
+  never silently substituted. Threads only affect CPU selection.
+
+The selected device compiles the kernel and verifies protocol vectors
+against CPU before reporting GPU capability. Each batch also compares
+its first digest with CPU, verifies any reported winner on CPU, and Go
+performs independent block validation. The GPU uses byte buffers for
+state, target, nonce and flags, avoiding device byte-order assumptions.
+Cancellation, shutdown and EOF stop dispatching further batches and
+join the current search; an in-flight GPU batch cannot be preempted.
+The existing daemon timeouts abort an unresponsive driver, including
+a cold compiler that exceeds the handshake deadline. No change to
+chain consensus, difficulty or synchronization policy is required.
 
 SHA3-512 uses the FIPS 202 permutation and padding. The CPU implementation
 absorbs the complete rate blocks of the immutable challenge once; only
@@ -60,12 +104,43 @@ and the supplied Go test script, run:
 GOFLAGS="-tags=testnet -run=TestRust" bash go.test.sh
 ```
 
-The tests measure hash attempts, cancel-to-replacement latency and
+The CPU and simulated IPC tests measure hash attempts, cancel-to-replacement latency and
 shutdown time, verify a returned nonce using Go SHA3-512, reject malformed
 protocol requests and verify synchronized nodes with B both connected and
 disconnected during production. Without the executable path these tests
 skip explicitly. Hash rates are machine-dependent and are not a consensus
 parameter or a guaranteed production benchmark.
+
+### Simulation versus physical GPU tests
+
+On Linux, the normal Rust suite builds a small test-only C shared library
+with the system C compiler. It simulates the OpenCL API and executes the
+identical kernel as scalar C work items. This tests the host ABI, buffers,
+nonce carries, comparison, selection, cancellation and solution validation,
+not a GPU driver or OpenCL compiler. The production executable never
+loads that test library.
+
+On a machine with a real GPU, list devices and run the explicitly ignored
+Rust hardware test, followed by the same Go protocol and network tests
+against the GPU backend:
+
+```sh
+GALBEN_TEST_OPENCL_DEVICE=0 cargo test --offline --locked --release real_opencl_device -- --ignored --nocapture
+```
+
+From galben-daemon with the release worker path and selected index:
+
+```sh
+GALBEN_TEST_MINER_PATH=/absolute/path/galben-miner GALBEN_TEST_OPENCL_DEVICE=0 \
+  GOFLAGS="-tags=testnet -run=TestRustOpenCL" bash go.test.sh
+```
+
+The physical tests are not verified on the CPU-only development sandbox.
+OpenCL device/compiler compatibility, GPU throughput, energy consumption
+and cancellation latency must be measured on actual representative GPUs.
+GPU acceleration may concentrate mining power among hardware owners;
+supporting multiple vendors and retaining CPU availability reduces vendor
+lock-in but does not guarantee equal hash rates or decentralization.
 
 ## License
 
