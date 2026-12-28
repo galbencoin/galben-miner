@@ -1,4 +1,6 @@
-# Galben CPU and OpenCL miner
+# galben-miner
+
+CPU and OpenCL mining worker for Galben, written in Rust.
 
 The miner is a standalone Rust executable for the Galben local miner
 protocol v1 (see `galben-daemon/MINER-PROTOCOL.md`). It has no network,
@@ -7,8 +9,9 @@ the public challenge and returns a nonce; Go checks and signs the block.
 
 ## Build
 
-Rust 1.101.0, Cargo and a system linker are sufficient. There are no
-external crates; the build works offline.
+Rust 1.101 or later, Cargo and a system linker are sufficient. There are no
+external crates; the build works offline. On Linux the tests also need the
+system C compiler (`cc`).
 
 ```sh
 cargo test --offline --locked
@@ -31,7 +34,8 @@ for the isolated genesis exception and bootstrap instructions.
 
 The daemon forwards `--backend auto|cpu|gpu`, `--threads N` and optionally
 `--device INDEX` to the worker. CPU thread count 0 (default) uses available
-parallelism, capped at 256; 1–256 explicitly overrides it. The CPU worker
+parallelism, capped at 256; 1–256 explicitly overrides it. Without options
+the worker uses `auto`. The CPU worker
 partitions the uint128 nonce space into disjoint strides. The GPU worker
 uses disjoint batches of at most 4096 consecutive nonces and never wraps.
 
@@ -50,11 +54,11 @@ List GPU indices and names independently of the daemon:
 ./target/release/galben-miner --list-devices
 ```
 
-This diagnostic writes names and zero-based indices to stderr, not to
-the binary stream. Enumeration order depends on installed drivers; list
-again after changing hardware or drivers. Only OpenCL GPU devices are
-listed; some may fail initialization or the kernel self-test. Request a
-specific one with:
+Use `--list-devices` alone, without other options. This diagnostic writes
+names and zero-based indices to stderr, not to the binary stream. Enumeration
+order depends on installed drivers; list again after changing hardware or
+drivers. Only OpenCL GPU devices are listed; some may fail initialization or
+the kernel self-test. Request a specific one with:
 
 ```sh
 ./galbend-testnet --mining --miner-path ../galben-miner/target/release/galben-miner \
@@ -97,19 +101,21 @@ logs are written to the protocol stream except defined frames.
 ## Go interoperability and network acceptance
 
 Build the release worker; set `GALBEN_TEST_MINER_PATH` to its absolute
-path when running the daemon's Go tests. With the Galben Go workspace
-and the supplied Go test script, run:
+path when running the daemon's Go tests. Run from `galben-daemon`:
 
 ```sh
-GOFLAGS="-tags=testnet -run=TestRust" bash go.test.sh
+GALBEN_TEST_MINER_PATH=/absolute/path/galben-miner \
+  go test -tags testnet -count=1 -v -run '^TestRust' ./internal/...
 ```
 
-The CPU and simulated IPC tests measure hash attempts, cancel-to-replacement latency and
-shutdown time, verify a returned nonce using Go SHA3-512, reject malformed
-protocol requests and verify synchronized nodes with B both connected and
-disconnected during production. Without the executable path these tests
-skip explicitly. Hash rates are machine-dependent and are not a consensus
-parameter or a guaranteed production benchmark.
+The CPU and simulated IPC tests measure hash attempts, cancel-to-replacement
+latency and shutdown time, verify a returned nonce using Go SHA3-512, reject
+malformed protocol requests and verify synchronized nodes with B both
+connected and disconnected during production. Without the executable path
+these tests skip explicitly. `TestRustAutoSelection` also checks that `auto`
+selects CPU when `GALBEN_TEST_NO_GPU=1` is set. Hash rates are
+machine-dependent and are not a consensus parameter or a guaranteed production
+benchmark.
 
 ### Simulation versus physical GPU tests
 
@@ -132,10 +138,10 @@ From galben-daemon with the release worker path and selected index:
 
 ```sh
 GALBEN_TEST_MINER_PATH=/absolute/path/galben-miner GALBEN_TEST_OPENCL_DEVICE=0 \
-  GOFLAGS="-tags=testnet -run=TestRustOpenCL" bash go.test.sh
+  go test -tags testnet -count=1 -v -run '^TestRustOpenCL' ./internal/...
 ```
 
-The physical tests are not verified on the CPU-only development sandbox.
+The physical GPU tests have not been verified on real hardware yet.
 OpenCL device/compiler compatibility, GPU throughput, energy consumption
 and cancellation latency must be measured on actual representative GPUs.
 GPU acceleration may concentrate mining power among hardware owners;
