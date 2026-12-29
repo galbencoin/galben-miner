@@ -91,6 +91,14 @@ impl Challenge {
         }
     }
 
+    // The target is part of the hashed challenge. Replace only the compared
+    // copy to test the boundary around a known digest.
+    #[cfg(test)]
+    pub fn with_target(mut self, target: [u8; 64]) -> Self {
+        self.target = target;
+        self
+    }
+
     // Portable byte representation for the OpenCL kernel. All lanes are
     // little-endian, while the nonce and target retain protocol byte order.
     pub fn device_input(&self, nonce: u128) -> [u8; 352] {
@@ -123,8 +131,34 @@ impl Challenge {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    // The nonce qualifies below its digest plus one, not at the digest.
+    pub fn boundary(raw: &[u8; CHALLENGE_SIZE], nonce: u128) -> [(Challenge, bool); 2] {
+        let equal = Challenge::new(raw).digest(nonce);
+        let mut above = equal;
+        for byte in above.iter_mut().rev() {
+            *byte = byte.wrapping_add(1);
+            if *byte != 0 {
+                break;
+            }
+        }
+        [
+            (Challenge::new(raw).with_target(equal), false),
+            (Challenge::new(raw).with_target(above), true),
+        ]
+    }
+
+    #[test]
+    fn strict_target() {
+        let raw = std::array::from_fn(|i| (i % 251) as u8);
+        for nonce in [0, u64::MAX as u128, u128::MAX] {
+            for (challenge, expected) in boundary(&raw, nonce) {
+                assert_eq!(challenge.qualifies(nonce), expected);
+            }
+        }
+    }
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()

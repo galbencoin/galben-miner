@@ -5,6 +5,7 @@ use std::ffi::{CString, c_char, c_int, c_void};
 use std::ptr::{null, null_mut};
 
 pub const BATCH: usize = 4096;
+const MAX_BUILD_LOG: usize = 4096;
 type Handle = *mut c_void;
 type Status = c_int;
 type Result<T> = std::result::Result<T, String>;
@@ -110,6 +111,7 @@ api! {
     clCreateCommandQueue(Handle, Handle, u64, *mut Status) -> Handle;
     clCreateProgramWithSource(Handle, u32, *const *const c_char, *const usize, *mut Status) -> Handle;
     clBuildProgram(Handle, u32, *const Handle, *const c_char, BuildCallback, Handle) -> Status;
+    clGetProgramBuildInfo(Handle, Handle, u32, usize, Handle, *mut usize) -> Status;
     clCreateKernel(Handle, *const c_char, *mut Status) -> Handle;
     clCreateBuffer(Handle, u64, usize, Handle, *mut Status) -> Handle;
     clSetKernelArg(Handle, u32, usize, *const c_void) -> Status;
@@ -132,7 +134,33 @@ fn check(status: Status, operation: &str) -> Result<()> {
     }
 }
 
-fn devices(api: &Api) -> Result<Vec<Handle>> {
+fn platform_devices(api: &Api, platform: Handle) -> Result<Vec<Handle>> {
+    let mut n = 0;
+    let status = unsafe { (api.clGetDeviceIDs)(platform, 4, 0, null_mut(), &mut n) };
+    if status == -1 {
+        return Ok(Vec::new());
+    }
+    // A failed call may leave the count at zero. Check the status first.
+    check(status, "OpenCL devices")?;
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if n > 1024 {
+        return Err("Too many OpenCL devices".into());
+    }
+    let mut found = vec![null_mut(); n as usize];
+    unsafe {
+        check(
+            (api.clGetDeviceIDs)(platform, 4, n, found.as_mut_ptr(), null_mut()),
+            "OpenCL devices",
+        )?;
+    }
+    Ok(found)
+}
+
+// Returns the GPUs of the usable platforms and one error per platform that
+// failed. The device indices are not reliable if there is any error.
+fn devices(api: &Api) -> Result<(Vec<Handle>, Vec<String>)> {
     let mut n = 0;
     unsafe {
         check(
@@ -151,34 +179,27 @@ fn devices(api: &Api) -> Result<Vec<Handle>> {
         )?;
     }
     let mut result = Vec::new();
-    for platform in platforms {
-        let mut n = 0;
-        let status = unsafe { (api.clGetDeviceIDs)(platform, 4, 0, null_mut(), &mut n) };
-        if status == -1 || n == 0 {
-            continue;
+    let mut errors = Vec::new();
+    for (index, platform) in platforms.into_iter().enumerate() {
+        match platform_devices(api, platform) {
+            Ok(found) if result.len() + found.len() > 4096 => {
+                return Err("Too many OpenCL devices".into());
+            }
+            Ok(found) => result.extend(found),
+            Err(e) => errors.push(format!("platform {index}: {e}")),
         }
-        check(status, "OpenCL devices")?;
-        if n > 1024 || result.len() + n as usize > 4096 {
-            return Err("Too many OpenCL devices".into());
-        }
-        let mut found = vec![null_mut(); n as usize];
-        unsafe {
-            check(
-                (api.clGetDeviceIDs)(platform, 4, n, found.as_mut_ptr(), null_mut()),
-                "OpenCL devices",
-            )?;
-        }
-        result.extend(found);
     }
     if result.is_empty() {
-        return Err("No OpenCL GPU devices".into());
+        errors.push("No OpenCL GPU devices".into());
+        return Err(errors.join("; "));
     }
-    Ok(result)
+    Ok((result, errors))
 }
 
 pub fn list() -> Result<()> {
     let api = Api::load(loader::NAME)?;
-    for (index, device) in devices(&api)?.into_iter().enumerate() {
+    let (found, errors) = devices(&api)?;
+    for (index, device) in found.into_iter().enumerate() {
         let mut n = 0;
         unsafe {
             check(
@@ -201,6 +222,9 @@ pub fn list() -> Result<()> {
             .filter(|c| !c.is_control())
             .collect();
         eprintln!("{index}: {name}");
+    }
+    if !errors.is_empty() {
+        return Err(format!("Incomplete device list: {}", errors.join("; ")));
     }
     Ok(())
 }
@@ -254,23 +278,31 @@ impl Gpu {
 
     fn select_from(loader_name: &str, index: Option<u32>) -> Result<Self> {
         let api = Api::load(loader_name)?;
-        let found = devices(&api)?;
+        let (found, mut errors) = devices(&api)?;
         if let Some(index) = index {
+            // The index may identify another device if a platform is missing.
+            if !errors.is_empty() {
+                return Err(errors.join("; "));
+            }
             let device = *found
                 .get(index as usize)
                 .ok_or("Requested OpenCL GPU device does not exist")?;
-            return Self::open(api, device);
+            return Self::open(api, device).map_err(|e| format!("GPU {index}: {e}"));
         }
         // Try compatible devices in enumeration order; no CPU device is
         // ever enumerated as a GPU. Failed initializations release handles.
-        let mut last = "No usable OpenCL GPU device".into();
-        for device in found {
+        for (index, device) in found.into_iter().enumerate() {
             match Self::open(Api::load(loader_name)?, device) {
-                Ok(gpu) => return Ok(gpu),
-                Err(e) => last = e,
+                Ok(gpu) => {
+                    if !errors.is_empty() {
+                        eprintln!("OpenCL skipped: {}", errors.join("; "));
+                    }
+                    return Ok(gpu);
+                }
+                Err(e) => errors.push(format!("GPU {index}: {e}")),
             }
         }
-        Err(last)
+        Err(errors.join("; "))
     }
 
     fn open(api: Api, device: Handle) -> Result<Self> {
@@ -310,7 +342,8 @@ impl Gpu {
                     null_mut(),
                 ),
                 "OpenCL kernel compilation",
-            )?;
+            )
+            .map_err(|e| e + &gpu.build_log(device))?;
             gpu.kernel = (gpu.api.clCreateKernel)(gpu.program, c"search".as_ptr(), &mut status);
             check(status, "OpenCL kernel")?;
             gpu.input = (gpu.api.clCreateBuffer)(gpu.context, 4, 352, null_mut(), &mut status);
@@ -339,6 +372,40 @@ impl Gpu {
         }
         gpu.self_test()?;
         Ok(gpu)
+    }
+
+    // Best effort: a missing log must not hide the compilation error.
+    fn build_log(&self, device: Handle) -> String {
+        let mut n = 0;
+        let status = unsafe {
+            (self.api.clGetProgramBuildInfo)(self.program, device, 0x1183, 0, null_mut(), &mut n)
+        };
+        if status != 0 || n == 0 || n > 1 << 20 {
+            return String::new();
+        }
+        let mut log = vec![0; n];
+        let status = unsafe {
+            (self.api.clGetProgramBuildInfo)(
+                self.program,
+                device,
+                0x1183,
+                n,
+                log.as_mut_ptr().cast(),
+                null_mut(),
+            )
+        };
+        if status != 0 {
+            return String::new();
+        }
+        let log: String = String::from_utf8_lossy(&log)
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(MAX_BUILD_LOG)
+            .collect();
+        match log.trim() {
+            "" => String::new(),
+            log => format!(": {log}"),
+        }
     }
 
     fn self_test(&mut self) -> Result<()> {
@@ -458,6 +525,11 @@ mod tests {
             let flags = gpu.batch(&challenge, start, n).unwrap();
             for (i, flag) in flags.into_iter().enumerate() {
                 assert_eq!(flag == 1, challenge.qualifies(start + i as u128));
+            }
+        }
+        for nonce in [0, u64::MAX as u128, u128::MAX] {
+            for (challenge, expected) in crate::pow::tests::boundary(&raw, nonce) {
+                assert_eq!(gpu.batch(&challenge, nonce, 1).unwrap(), [expected as u8]);
             }
         }
         assert!(gpu.batch(&challenge, u128::MAX, 2).is_err());

@@ -58,7 +58,9 @@ Use `--list-devices` alone, without other options. This diagnostic writes
 names and zero-based indices to stderr, not to the binary stream. Enumeration
 order depends on installed drivers; list again after changing hardware or
 drivers. Only OpenCL GPU devices are listed; some may fail initialization or
-the kernel self-test. Request a specific one with:
+the kernel self-test. If a platform cannot be enumerated, the command prints
+the devices of the others and its error, and fails: the indices are not
+reliable until that platform works. Request a specific device with:
 
 ```sh
 ./galbend-testnet --mining --miner-path ../galben-miner/target/release/galben-miner \
@@ -69,9 +71,22 @@ the kernel self-test. Request a specific one with:
 * `gpu`: requires a usable GPU, selecting the first usable enumerated
   device if no index is specified.
 * `auto`: tries GPUs in enumeration order; falls back to CPU if none
-  initialize successfully and no device index was specified.
+  initialize successfully and no device index was specified. A driver that
+  stalls or ends the worker prevents this; galbend then selects CPU for
+  its next launch.
 * `--miner-device`: explicit index with auto or gpu; failure is fatal,
-  never silently substituted. Threads only affect CPU selection.
+  never silently substituted. This includes any platform that cannot be
+  enumerated, because the index could then identify another device.
+  Threads only affect CPU selection.
+
+Startup errors on stderr identify each platform or GPU that failed and
+include the start of the kernel build log. galbend discards them. To read
+them, send a single HELLO frame to the worker:
+
+```sh
+printf '\000\000\000\012\001\001\000\000\000\000\000\000\000\000' | \
+  ./target/release/galben-miner --backend gpu >/dev/null
+```
 
 The selected device compiles the kernel and verifies protocol vectors
 against CPU before reporting GPU capability. Each batch also compares
@@ -79,7 +94,9 @@ its first digest with CPU, verifies any reported winner on CPU, and Go
 performs independent block validation. The GPU uses byte buffers for
 state, target, nonce and flags, avoiding device byte-order assumptions.
 Cancellation, shutdown and EOF stop dispatching further batches and
-join the current search; an in-flight GPU batch cannot be preempted.
+join the current search; an in-flight GPU batch cannot be preempted. If
+the search does not stop within three seconds, the worker aborts without
+waiting for the driver.
 The existing daemon timeouts abort an unresponsive driver, including
 a cold compiler that exceeds the handshake deadline. No change to
 chain consensus, difficulty or synchronization policy is required.
@@ -94,7 +111,8 @@ This implementation is specific to the fixed v1 challenge size, not
 a general-purpose cryptographic library.
 
 Stdout is exclusively binary IPC. The session owner sends cumulative
-STATS approximately every 500 ms while searching; galbend reports
+STATS approximately every 500 ms while the count increases; a blocked
+driver sends none, so the daemon read timeout expires. galbend reports
 attempts and average hashes per second at debug level. No hashes or
 logs are written to the protocol stream except defined frames.
 
@@ -123,8 +141,10 @@ On Linux, the normal Rust suite builds a small test-only C shared library
 with the system C compiler. It simulates the OpenCL API and executes the
 identical kernel as scalar C work items. This tests the host ABI, buffers,
 nonce carries, comparison, selection, cancellation and solution validation,
-not a GPU driver or OpenCL compiler. The production executable never
-loads that test library.
+not a GPU driver or OpenCL compiler. `tests/session.rs` runs the worker
+executable over its protocol, with CPU and with variants of that library
+that fail or block at a fixed point. The production executable loads the
+test library only there, through `LD_LIBRARY_PATH`.
 
 On a machine with a real GPU, list devices and run the explicitly ignored
 Rust hardware test, followed by the same Go protocol and network tests

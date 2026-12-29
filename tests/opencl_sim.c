@@ -4,6 +4,36 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+/* Faults are fixed at compile time (-D), so each test has its own library.
+ * SIM_FALSE_POSITIVE, SIM_FAIL_BATCH and SIM_HANG_BATCH count batches from
+ * 1; the self-test uses the first two. SIM_EXTRA_PLATFORM adds a platform
+ * before the normal one, with that status and an untouched device count. */
+#ifndef SIM_USABLE
+#define SIM_USABLE gpu0
+#endif
+#ifndef SIM_COUNT_STATUS
+#define SIM_COUNT_STATUS 0
+#endif
+#ifndef SIM_HANDLES_STATUS
+#define SIM_HANDLES_STATUS 0
+#endif
+#ifndef SIM_BUILD_STATUS
+#define SIM_BUILD_STATUS 0
+#endif
+#ifndef SIM_LOG_STATUS
+#define SIM_LOG_STATUS 0
+#endif
+#ifndef SIM_FALSE_POSITIVE
+#define SIM_FALSE_POSITIVE 0
+#endif
+#ifndef SIM_FAIL_BATCH
+#define SIM_FAIL_BATCH 0
+#endif
+#ifndef SIM_HANG_BATCH
+#define SIM_HANG_BATCH 0
+#endif
 
 typedef uint64_t ulong;
 typedef uint32_t uint;
@@ -20,14 +50,33 @@ typedef void *handle;
 typedef struct { uchar *bytes; size_t size; } buffer;
 typedef struct { buffer *input, *output; } kernel;
 static int platform, gpu0, gpu1;
+static unsigned long batches;
+static volatile int blocked;
 
+/* A real driver may also wait for its own thread when the process exits. */
+__attribute__((destructor)) static void unload(void) { while (blocked) pause(); }
+
+#ifdef SIM_EXTRA_PLATFORM
+static int extra;
+int clGetPlatformIDs(uint n, handle *p, uint *count) {
+    if (count) *count = 2;
+    if (n >= 2 && p) { p[0] = &extra; p[1] = &platform; }
+    return 0;
+}
+#else
 int clGetPlatformIDs(uint n, handle *p, uint *count) {
     if (count) *count = 1;
     if (n && p) p[0] = &platform;
     return 0;
 }
+#endif
 int clGetDeviceIDs(handle p, ulong type, uint n, handle *d, uint *count) {
+#ifdef SIM_EXTRA_PLATFORM
+    if (p == &extra) return SIM_EXTRA_PLATFORM;
+#endif
     if (p != &platform || type != 4) return -1;
+    if (SIM_COUNT_STATUS && count) return SIM_COUNT_STATUS;
+    if (SIM_HANDLES_STATUS && d) return SIM_HANDLES_STATUS;
     if (count) *count = 2;
     if (n >= 2 && d) { d[0] = &gpu0; d[1] = &gpu1; }
     return 0;
@@ -47,7 +96,7 @@ static handle object(size_t n, int *status) {
 handle clCreateContext(const intptr_t *props, uint n, const handle *device,
     void (*callback)(const char*,const void*,size_t,handle), handle user, int *status) {
     (void)props; (void)n; (void)callback; (void)user;
-    if (*device != &gpu0) { *status = -2; return NULL; }
+    if (*device != &SIM_USABLE) { *status = -2; return NULL; }
     return object(1,status);
 }
 handle clCreateCommandQueue(handle context, handle device, ulong properties, int *status) {
@@ -59,7 +108,18 @@ handle clCreateProgramWithSource(handle c, uint n, const char **s, const size_t 
 int clBuildProgram(handle p, uint n, const handle *d, const char *opts,
     void (*callback)(handle,handle), handle user) {
     (void)p; (void)n; (void)d; (void)callback; (void)user;
-    return strcmp(opts,"-cl-std=CL1.2") ? -43 : 0;
+    return strcmp(opts,"-cl-std=CL1.2") ? -43 : SIM_BUILD_STATUS;
+}
+int clGetProgramBuildInfo(handle p, handle d, uint key, size_t size, handle data, size_t *n) {
+    (void)p; (void)d;
+    static char log[8192] = "unsupported\033\nkernel ";
+    if (key != 0x1183) return -30;
+    if (SIM_LOG_STATUS) return SIM_LOG_STATUS;
+    if (n) *n = sizeof(log);
+    if (data && size < sizeof(log)) return -30;
+    memset(log+strlen(log),'x',sizeof(log)-1-strlen(log));
+    if (data) memcpy(data,log,sizeof(log));
+    return 0;
 }
 handle clCreateKernel(handle p, const char *name, int *status) {
     (void)p;
@@ -93,8 +153,12 @@ int clEnqueueNDRangeKernel(handle q, handle k, uint dimensions, const size_t *of
     (void)q; (void)offset; (void)local; (void)ne; (void)events; (void)event;
     kernel *s = k;
     if (dimensions != 1 || s->input->size != 352 || *global+64 > s->output->size) return -30;
+    ++batches;
+    if (SIM_FAIL_BATCH && batches >= SIM_FAIL_BATCH) return -5;
+    if (SIM_HANG_BATCH && batches >= SIM_HANG_BATCH) for (blocked=1;;) pause();
     total = *global;
     for (id=0; id<total; ++id) search(s->input->bytes,s->output->bytes);
+    if (SIM_FALSE_POSITIVE && batches >= SIM_FALSE_POSITIVE) memset(s->output->bytes,1,total);
     return 0;
 }
 int clEnqueueReadBuffer(handle q, handle mem, uint blocking, size_t offset, size_t n,

@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 const MAX_THREADS: usize = 256;
 const POLL: Duration = Duration::from_millis(50);
 const REPORT: Duration = Duration::from_millis(500);
+// Below the five-second daemon deadline, and far above a healthy batch.
+const STOP: Duration = Duration::from_secs(3);
 
 struct Frame {
     kind: u8,
@@ -65,6 +67,7 @@ struct Search {
     winner: Arc<Mutex<Option<u128>>>,
     threads: Vec<JoinHandle<()>>,
     report: Instant,
+    reported: u64,
 }
 
 impl Search {
@@ -77,6 +80,7 @@ impl Search {
             winner: Arc::new(Mutex::new(None)),
             threads: Vec::new(),
             report: Instant::now(),
+            reported: 0,
         };
         for index in 0..count {
             let (challenge, stopped, hashes, winner) = (
@@ -127,6 +131,7 @@ impl Search {
             winner: Arc::new(Mutex::new(None)),
             threads: Vec::new(),
             report: Instant::now(),
+            reported: 0,
         };
         let (stopped, hashes, winner) = (
             Arc::clone(&search.stopped),
@@ -170,6 +175,17 @@ impl Search {
 
     fn stop(&mut self) -> bool {
         self.stopped.store(true, Ordering::Relaxed);
+        let at = Instant::now();
+        while !self.threads.iter().all(JoinHandle::is_finished) {
+            if at.elapsed() >= STOP {
+                // A thread is blocked in the driver and cannot be joined. Do
+                // not outlive the daemon, and do not run the exit handlers
+                // of that driver: they may wait for the same operation.
+                let _ = writeln!(io::stderr(), "Search did not stop; aborting");
+                std::process::abort();
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
         let mut ok = true;
         for thread in self.threads.drain(..) {
             ok &= thread.join().is_ok();
@@ -348,14 +364,14 @@ fn session(w: &mut impl Write, prefs: Result<Preferences, u8>) -> Result<(), u8>
                 // report a permanently idle job as healthy.
                 return Err(3);
             } else if job.report.elapsed() >= REPORT {
-                send(
-                    w,
-                    6,
-                    job.id,
-                    &job.hashes.load(Ordering::Relaxed).to_be_bytes(),
-                )
-                .map_err(|_| 3u8)?;
-                job.report = Instant::now();
+                // Report only progress. A blocked driver then exceeds the
+                // daemon read deadline instead of appearing healthy.
+                let hashes = job.hashes.load(Ordering::Relaxed);
+                if hashes > job.reported {
+                    send(w, 6, job.id, &hashes.to_be_bytes()).map_err(|_| 3u8)?;
+                    job.report = Instant::now();
+                    job.reported = hashes;
+                }
             }
         }
     }
@@ -396,6 +412,30 @@ mod tests {
         assert!(read_frame(&mut &output[..8]).is_err());
         output[4] = 2;
         assert!(read_frame(&mut output.as_slice()).is_err());
+    }
+
+    #[test]
+    fn threads_search_disjoint_nonces() {
+        // With two threads, one searches even and the other odd nonces. Both
+        // must win some of the races.
+        let mut raw = [0; CHALLENGE_SIZE];
+        raw[2862] = 16;
+        let mut parities = [false; 2];
+        for id in 1..=500u64 {
+            raw[..8].copy_from_slice(&id.to_be_bytes());
+            let mut search = Search::start(id, &raw, 2).unwrap();
+            while !search.threads.iter().all(JoinHandle::is_finished) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(search.stop());
+            let nonce = search.winner.lock().unwrap().unwrap();
+            assert!(Challenge::new(&raw).qualifies(nonce));
+            parities[(nonce % 2) as usize] = true;
+            if parities == [true; 2] {
+                return;
+            }
+        }
+        panic!("a search thread never won: {parities:?}");
     }
 
     #[test]
