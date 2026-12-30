@@ -1,6 +1,7 @@
 // SHA3-512 (FIPS 202). The challenge is fixed for a job; absorb its
 // complete rate blocks once and copy the resulting state for each nonce.
 pub const CHALLENGE_SIZE: usize = 2925;
+// Bytes absorbed by each permutation, and constants of Keccak-f[1600].
 const RATE: usize = 72;
 const ROUNDS: [u64; 24] = [
     0x0000000000000001,
@@ -32,8 +33,10 @@ const ROTATIONS: [u32; 25] = [
     0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14,
 ];
 
+// Applies the 24 rounds of Keccak-f[1600] to the state.
 fn permute(a: &mut [u64; 25]) {
     for rc in ROUNDS {
+        // Theta: mix the parity of the columns.
         let mut c = [0; 5];
         for x in 0..5 {
             c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
@@ -44,6 +47,7 @@ fn permute(a: &mut [u64; 25]) {
                 a[x + 5 * y] ^= d;
             }
         }
+        // Rho and pi: rotate and move the lanes.
         let mut b = [0; 25];
         for x in 0..5 {
             for y in 0..5 {
@@ -51,15 +55,18 @@ fn permute(a: &mut [u64; 25]) {
                 b[y + 5 * ((2 * x + 3 * y) % 5)] = a[i].rotate_left(ROTATIONS[i]);
             }
         }
+        // Chi: the only step that is not linear.
         for y in 0..5 {
             for x in 0..5 {
                 a[x + 5 * y] = b[x + 5 * y] ^ (!b[(x + 1) % 5 + 5 * y] & b[(x + 2) % 5 + 5 * y]);
             }
         }
+        // Iota: break the symmetry between rounds.
         a[0] ^= rc;
     }
 }
 
+// Adds one complete block to the state and permutes it.
 fn absorb(state: &mut [u64; 25], block: &[u8]) {
     for (lane, word) in state.iter_mut().zip(block.chunks_exact(8)) {
         *lane ^= u64::from_le_bytes(word.try_into().unwrap());
@@ -67,6 +74,7 @@ fn absorb(state: &mut [u64; 25], block: &[u8]) {
     permute(state);
 }
 
+// Challenge with its fixed part already hashed.
 pub struct Challenge {
     state: [u64; 25],
     tail: [u8; RATE],
@@ -74,6 +82,8 @@ pub struct Challenge {
 }
 
 impl Challenge {
+    // Absorbs the 40 complete blocks and prepares the last one with the
+    // padding.
     pub fn new(bytes: &[u8; CHALLENGE_SIZE]) -> Self {
         let mut state = [0; 25];
         let mut blocks = bytes.chunks_exact(RATE);
@@ -82,11 +92,13 @@ impl Challenge {
         }
         let mut tail = [0; RATE];
         tail[..blocks.remainder().len()].copy_from_slice(blocks.remainder());
+        // SHA3 padding after the 16 bytes reserved for the nonce.
         tail[CHALLENGE_SIZE % RATE + 16] = 0x06;
         tail[RATE - 1] |= 0x80;
         Self {
             state,
             tail,
+            // The target is the last field of the challenge.
             target: bytes[2861..].try_into().unwrap(),
         }
     }
@@ -112,6 +124,7 @@ impl Challenge {
         input
     }
 
+    // Returns the SHA3-512 digest of the challenge followed by the nonce.
     pub fn digest(&self, nonce: u128) -> [u8; 64] {
         let mut state = self.state;
         let mut tail = self.tail;
@@ -125,6 +138,8 @@ impl Challenge {
         digest
     }
 
+    // Reports whether the digest is below the target. Arrays compare as
+    // big-endian numbers.
     pub fn qualifies(&self, nonce: u128) -> bool {
         self.digest(nonce) < self.target
     }

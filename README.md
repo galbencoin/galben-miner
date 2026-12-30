@@ -39,6 +39,52 @@ the worker uses `auto`. The CPU worker
 partitions the uint128 nonce space into disjoint strides. The GPU worker
 uses disjoint batches of at most 4096 consecutive nonces and never wraps.
 
+## Flow
+
+```text
+stdin thread -> frames -> session (main thread) -> stdout
+                             |
+     HELLO        select the backend -> CAPABILITIES
+     NEW_JOB      start a search -> STATS every 500 ms -> SOLUTION
+     CANCEL_JOB   stop and join the search
+     SHUTDOWN     stop, join and exit
+
+search:  Challenge::new absorbs the fixed 2,880 bytes once
+         CPU: one thread per nonce stride    GPU: batches of 4,096 nonces
+```
+
+## Ports and adapters
+
+| Port | Direction | Adapter |
+| --- | --- | --- |
+| Binary protocol v1 on stdin and stdout | Inbound | `internal/mineripc` in `galben-daemon` |
+| `Backend` | Internal | `Cpu`, with native threads, or `Gpu`, with OpenCL |
+| OpenCL 1.2 runtime | Outbound, optional | Loaded at runtime by the `loader` module of each platform |
+
+| File | Responsibility |
+| --- | --- |
+| `src/main.rs` | Protocol, options, searches and fallback to CPU |
+| `src/pow.rs` | SHA3-512 with a precomputed prefix, and the target comparison |
+| `src/opencl.rs` | Device selection, kernel compilation, batches and self-test |
+| `src/search.cl` | Kernel that tests one nonce per work item |
+
+The process opens no network port.
+
+## Protocol example
+
+This command performs a complete handshake with the CPU backend and then ends the session. It sends HELLO and SHUTDOWN and prints the CAPABILITIES frame:
+
+```sh
+printf '\0\0\0\012\001\001\0\0\0\0\0\0\0\0\0\0\0\012\001\010\0\0\0\0\0\0\0\0' | \
+  ./target/release/galben-miner --backend cpu | od -An -tx1
+```
+
+```text
+ 00 00 00 0b 01 02 00 00 00 00 00 00 00 00 01
+```
+
+The last byte is the capability: 1 for CPU and 2 for GPU.
+
 ## OpenCL devices
 
 The first GPU backend uses OpenCL C 1.2. The miner loads the system OpenCL

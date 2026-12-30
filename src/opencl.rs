@@ -4,8 +4,11 @@ use crate::pow::{CHALLENGE_SIZE, Challenge};
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::ptr::{null, null_mut};
 
+// Nonces per batch. A batch cannot be interrupted, so it has to be short.
 pub const BATCH: usize = 4096;
+// Characters of the compiler log that are printed.
 const MAX_BUILD_LOG: usize = 4096;
+// Types of the OpenCL C interface.
 type Handle = *mut c_void;
 type Status = c_int;
 type Result<T> = std::result::Result<T, String>;
@@ -13,6 +16,7 @@ type ContextCallback =
     Option<unsafe extern "system" fn(*const c_char, *const c_void, usize, Handle)>;
 type BuildCallback = Option<unsafe extern "system" fn(Handle, Handle)>;
 
+// Loader for Linux. Flag 2 is RTLD_NOW, which resolves every symbol at once.
 #[cfg(target_os = "linux")]
 mod loader {
     use super::*;
@@ -36,6 +40,7 @@ mod loader {
     }
 }
 
+// Loader for Windows. Flag 0x800 searches only the system directory.
 #[cfg(target_os = "windows")]
 mod loader {
     use super::*;
@@ -59,6 +64,7 @@ mod loader {
     }
 }
 
+// On other platforms the library is never found, so auto selects the CPU.
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 mod loader {
     use super::*;
@@ -72,6 +78,7 @@ mod loader {
     pub unsafe fn close(_: Handle) {}
 }
 
+// Closes the library when the last function that uses it is dropped.
 struct Library(Handle);
 impl Drop for Library {
     fn drop(&mut self) {
@@ -79,6 +86,8 @@ impl Drop for Library {
     }
 }
 
+// Declares a structure with one function pointer per OpenCL call, and a
+// loader that fails if any of them is missing.
 macro_rules! api {
     ($($name:ident($($arg:ty),*) -> $ret:ty;)+) => {
         #[allow(non_snake_case)]
@@ -96,6 +105,7 @@ macro_rules! api {
                 $(let $name = unsafe {
                     let ptr = loader::symbol(raw, concat!(stringify!($name), "\0").as_ptr().cast());
                     if ptr.is_null() { return Err(concat!("OpenCL symbol missing: ", stringify!($name)).into()); }
+                    // The signature must match the OpenCL 1.2 header exactly.
                     std::mem::transmute::<Handle, unsafe extern "system" fn($($arg),*) -> $ret>(ptr)
                 };)+
                 Ok(Self { $($name,)+ _library: library })
@@ -126,6 +136,7 @@ api! {
     clReleaseContext(Handle) -> Status;
 }
 
+// Converts an OpenCL status code into a result.
 fn check(status: Status, operation: &str) -> Result<()> {
     if status == 0 {
         Ok(())
@@ -134,9 +145,11 @@ fn check(status: Status, operation: &str) -> Result<()> {
     }
 }
 
+// Returns the GPUs of one platform. Type 4 is CL_DEVICE_TYPE_GPU.
 fn platform_devices(api: &Api, platform: Handle) -> Result<Vec<Handle>> {
     let mut n = 0;
     let status = unsafe { (api.clGetDeviceIDs)(platform, 4, 0, null_mut(), &mut n) };
+    // CL_DEVICE_NOT_FOUND: the platform works but has no GPU.
     if status == -1 {
         return Ok(Vec::new());
     }
@@ -199,6 +212,7 @@ fn devices(api: &Api) -> Result<(Vec<Device>, Vec<String>)> {
     Ok((result, errors))
 }
 
+// Prints the index and the name of each GPU to stderr.
 pub fn list() -> Result<()> {
     let api = Api::load(loader::NAME)?;
     let (found, errors) = devices(&api)?;
@@ -206,6 +220,8 @@ pub fn list() -> Result<()> {
         let mut n = 0;
         unsafe {
             check(
+                // 0x102b is CL_DEVICE_NAME. The first call returns its
+                // length.
                 (api.clGetDeviceInfo)(device, 0x102b, 0, null_mut(), &mut n),
                 "OpenCL device name",
             )?;
@@ -220,6 +236,7 @@ pub fn list() -> Result<()> {
                 "OpenCL device name",
             )?;
         }
+        // Remove control characters, because the driver chooses this text.
         let name: String = String::from_utf8_lossy(&name)
             .chars()
             .filter(|c| !c.is_control())
@@ -232,6 +249,8 @@ pub fn list() -> Result<()> {
     Ok(())
 }
 
+// Compiled kernel with its buffers for one device. Null handles have not been
+// created yet, so a partial value can also be dropped.
 pub struct Gpu {
     api: Api,
     context: Handle,
@@ -275,10 +294,12 @@ impl Drop for Gpu {
 }
 
 impl Gpu {
+    // Opens the requested GPU, or the first one that works.
     pub fn select(index: Option<u32>) -> Result<Self> {
         Self::select_from(loader::NAME, index)
     }
 
+    // Same as select, with a replaceable library for the tests.
     fn select_from(loader_name: &str, index: Option<u32>) -> Result<Self> {
         let api = Api::load(loader_name)?;
         let (found, mut errors) = devices(&api)?;
@@ -308,6 +329,8 @@ impl Gpu {
         Err(errors.join("; "))
     }
 
+    // Creates every object of the device and verifies the kernel before using
+    // it.
     fn open(api: Api, (platform, device): Device) -> Result<Self> {
         let mut gpu = Self {
             api,
@@ -320,6 +343,7 @@ impl Gpu {
         };
         let mut status = 0;
         // Without CL_CONTEXT_PLATFORM, the driver chooses the platform.
+        // 0x1084 is CL_CONTEXT_PLATFORM. The list ends with zero.
         let properties = [0x1084, platform as isize, 0];
         unsafe {
             gpu.context = (gpu.api.clCreateContext)(
@@ -357,6 +381,7 @@ impl Gpu {
             .map_err(|e| e + &gpu.build_log(device))?;
             gpu.kernel = (gpu.api.clCreateKernel)(gpu.program, c"search".as_ptr(), &mut status);
             check(status, "OpenCL kernel")?;
+            // Flags 4 and 2 are CL_MEM_READ_ONLY and CL_MEM_WRITE_ONLY.
             gpu.input = (gpu.api.clCreateBuffer)(gpu.context, 4, 352, null_mut(), &mut status);
             check(status, "OpenCL input buffer")?;
             gpu.output =
@@ -388,6 +413,7 @@ impl Gpu {
     // Best effort: a missing log must not hide the compilation error.
     fn build_log(&self, device: Handle) -> String {
         let mut n = 0;
+        // 0x1183 is CL_PROGRAM_BUILD_LOG.
         let status = unsafe {
             (self.api.clGetProgramBuildInfo)(self.program, device, 0x1183, 0, null_mut(), &mut n)
         };
@@ -419,6 +445,7 @@ impl Gpu {
         }
     }
 
+    // Compares the device with the CPU before accepting it.
     fn self_test(&mut self) -> Result<()> {
         // The same synthetic challenge as MINER-PROTOCOL.md, and a
         // nontrivial target across a 64-bit nonce carry boundary.
@@ -443,12 +470,15 @@ impl Gpu {
         Ok(())
     }
 
+    // Tests count consecutive nonces and returns one flag for each of them.
     pub fn batch(&mut self, challenge: &Challenge, start: u128, count: usize) -> Result<Vec<u8>> {
         if count == 0 || count > BATCH || start.checked_add(count as u128 - 1).is_none() {
             return Err("Invalid OpenCL nonce range".into());
         }
         let input = challenge.device_input(start);
         let mut output = vec![0; count + 64];
+        // The write and the read are blocking, so the buffers outlive both
+        // calls.
         unsafe {
             check(
                 (self.api.clEnqueueWriteBuffer)(
@@ -493,6 +523,8 @@ impl Gpu {
                 "OpenCL read",
             )?;
         }
+        // Check the first nonce of every batch against the CPU, and reject
+        // invalid flags.
         if output[count..] != challenge.digest(start)
             || (output[0] == 1) != challenge.qualifies(start)
             || output[..count].iter().any(|x| *x > 1)

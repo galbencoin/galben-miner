@@ -1,3 +1,6 @@
+// Mining worker for the Galben daemon. It reads frames from stdin, searches
+// for a nonce and writes the results to stdout. See MINER-PROTOCOL.md in
+// galben-daemon.
 mod opencl;
 mod pow;
 
@@ -11,23 +14,28 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+// Limits and intervals of the worker.
 const MAX_THREADS: usize = 256;
 const POLL: Duration = Duration::from_millis(50);
 const REPORT: Duration = Duration::from_millis(500);
 // Below the five-second daemon deadline, and far above a healthy batch.
 const STOP: Duration = Duration::from_secs(3);
 
+// Message received from the daemon.
 struct Frame {
     kind: u8,
     id: u64,
     data: Vec<u8>,
 }
 
+// Reads one frame. It returns None only if the stream ends between frames.
 fn read_frame(r: &mut impl Read) -> io::Result<Option<Frame>> {
     let mut length = [0; 4];
     if r.read(&mut length[..1])? == 0 {
         return Ok(None);
     }
+    // The first byte is read apart to tell a clean end from a truncated
+    // frame.
     r.read_exact(&mut length[1..])?;
     let n = u32::from_be_bytes(length) as usize;
     if !(10..=10 + CHALLENGE_SIZE).contains(&n) {
@@ -36,6 +44,8 @@ fn read_frame(r: &mut impl Read) -> io::Result<Option<Frame>> {
     let mut body = vec![0; n];
     r.read_exact(&mut body)?;
     let id = u64::from_be_bytes(body[2..10].try_into().unwrap());
+    // Accept only the messages that the daemon can send, with their exact
+    // size.
     let valid = match body[1] {
         1 | 8 => id == 0 && n == 10,
         3 => id != 0 && n == 10 + CHALLENGE_SIZE,
@@ -52,6 +62,8 @@ fn read_frame(r: &mut impl Read) -> io::Result<Option<Frame>> {
     }))
 }
 
+// Writes one complete frame and flushes it, since the daemon is waiting for
+// it.
 fn send(w: &mut impl Write, kind: u8, id: u64, data: &[u8]) -> io::Result<()> {
     w.write_all(&((10 + data.len()) as u32).to_be_bytes())?;
     w.write_all(&[1, kind])?;
@@ -60,6 +72,8 @@ fn send(w: &mut impl Write, kind: u8, id: u64, data: &[u8]) -> io::Result<()> {
     w.flush()
 }
 
+// Search in progress. The threads share the stop flag, the counter and the
+// winner.
 struct Search {
     id: u64,
     stopped: Arc<AtomicBool>,
@@ -71,6 +85,8 @@ struct Search {
 }
 
 impl Search {
+    // Starts one CPU thread per stride. Thread i tries the nonces i, i +
+    // count, i + 2 * count and so on, so no nonce is tried twice.
     fn start(id: u64, bytes: &[u8; CHALLENGE_SIZE], count: usize) -> io::Result<Self> {
         let challenge = Arc::new(Challenge::new(bytes));
         let mut search = Self {
@@ -95,12 +111,16 @@ impl Search {
                 while !stopped.load(Ordering::Relaxed) {
                     let solution = challenge.qualifies(nonce);
                     batch += 1;
+                    // Update the shared counter once per batch to avoid
+                    // contention.
                     if batch == 256 || solution {
                         hashes.fetch_add(batch, Ordering::Relaxed);
                         batch = 0;
                     }
                     if solution {
                         let mut result = winner.lock().unwrap();
+                        // Only the first thread that stops the search records
+                        // its nonce.
                         if !stopped.swap(true, Ordering::Relaxed) {
                             *result = Some(nonce);
                         }
@@ -118,6 +138,7 @@ impl Search {
         Ok(search)
     }
 
+    // Starts a single thread that sends consecutive batches to the GPU.
     fn start_gpu(
         id: u64,
         bytes: &[u8; CHALLENGE_SIZE],
@@ -142,6 +163,8 @@ impl Search {
             let mut gpu = gpu.lock().unwrap();
             let mut start = 0u128;
             while !stopped.load(Ordering::Relaxed) {
+                // The last batch can be shorter, because the nonce never
+                // wraps.
                 let count = (u128::MAX - start).min(opencl::BATCH as u128 - 1) as usize + 1;
                 let flags = match gpu.batch(&challenge, start, count) {
                     Ok(flags) => flags,
@@ -153,6 +176,8 @@ impl Search {
                 hashes.fetch_add(count as u64, Ordering::Relaxed);
                 if let Some(index) = flags.iter().position(|x| *x == 1) {
                     let nonce = start + index as u128;
+                    // Never trust the device. The CPU repeats the winning
+                    // hash.
                     if !challenge.qualifies(nonce) {
                         eprintln!("OpenCL proof failed CPU verification");
                         return;
@@ -173,6 +198,8 @@ impl Search {
         Ok(search)
     }
 
+    // Stops every thread and waits for them. It returns false if any of them
+    // failed.
     fn stop(&mut self) -> bool {
         self.stopped.store(true, Ordering::Relaxed);
         let at = Instant::now();
@@ -194,12 +221,14 @@ impl Search {
     }
 }
 
+// A search that goes out of scope always stops its threads.
 impl Drop for Search {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
+// Options received on the command line.
 #[derive(Debug, PartialEq, Eq)]
 struct Preferences {
     backend: String,
@@ -207,6 +236,7 @@ struct Preferences {
     device: Option<u32>,
 }
 
+// Parses the options. The error is the code that will be sent to the daemon.
 fn preferences(args: impl Iterator<Item = String>) -> Result<Preferences, u8> {
     let mut args = args;
     let mut backend = None;
@@ -235,6 +265,7 @@ fn preferences(args: impl Iterator<Item = String>) -> Result<Preferences, u8> {
     if backend == "cpu" && device.is_some() {
         return Err(1);
     }
+    // Zero selects the parallelism available on this machine.
     let threads = match count.unwrap_or(0) {
         0 => thread::available_parallelism()
             .map_or(1, usize::from)
@@ -249,16 +280,20 @@ fn preferences(args: impl Iterator<Item = String>) -> Result<Preferences, u8> {
     })
 }
 
+// Selected backend. The mutex gives the GPU to one search at a time.
 enum Backend {
     Cpu(usize),
     Gpu(Arc<Mutex<opencl::Gpu>>),
 }
 
 impl Backend {
+    // Opens the requested backend. Only auto without a device can fall back
+    // to CPU.
     fn select(prefs: Preferences) -> Result<Self, u8> {
         Self::select_with(prefs, opencl::Gpu::select)
     }
 
+    // Same as select, with a replaceable GPU selection for the tests.
     fn select_with(
         prefs: Preferences,
         select: impl FnOnce(Option<u32>) -> Result<opencl::Gpu, String>,
@@ -279,6 +314,7 @@ impl Backend {
         }
     }
 
+    // Value of the CAPABILITIES message.
     fn capability(&self) -> u8 {
         match self {
             Self::Cpu(_) => 1,
@@ -286,6 +322,7 @@ impl Backend {
         }
     }
 
+    // Starts a search for one job.
     fn start(&self, id: u64, bytes: &[u8; CHALLENGE_SIZE]) -> io::Result<Search> {
         match self {
             Self::Cpu(count) => Search::start(id, bytes, *count),
@@ -294,6 +331,8 @@ impl Backend {
     }
 }
 
+// Runs the protocol until the daemon closes it. The error is the code to
+// report.
 fn session(w: &mut impl Write, prefs: Result<Preferences, u8>) -> Result<(), u8> {
     // Only this thread writes stdout. The input thread may block on stdin;
     // returning from main ends the process after all search threads join.
@@ -311,6 +350,7 @@ fn session(w: &mut impl Write, prefs: Result<Preferences, u8>) -> Result<(), u8>
         })
         .map_err(|_| 3u8)?;
 
+    // The first message must be HELLO.
     match rx.recv() {
         Ok(Ok(Some(Frame { kind: 1, .. }))) => {}
         Ok(Ok(None)) => return Ok(()),
@@ -321,6 +361,7 @@ fn session(w: &mut impl Write, prefs: Result<Preferences, u8>) -> Result<(), u8>
     let mut active: Option<Search> = None;
     let mut last = 0;
     loop {
+        // While a search is active, wake up regularly to report its progress.
         let received = if active.is_some() {
             rx.recv_timeout(POLL)
         } else {
@@ -328,6 +369,8 @@ fn session(w: &mut impl Write, prefs: Result<Preferences, u8>) -> Result<(), u8>
         };
         match received {
             Ok(Ok(Some(frame))) => match frame.kind {
+                // NEW_JOB: only one search at a time, with increasing
+                // identifiers.
                 3 if active.is_none() && frame.id > last => {
                     last = frame.id;
                     active = Some(
@@ -336,6 +379,7 @@ fn session(w: &mut impl Write, prefs: Result<Preferences, u8>) -> Result<(), u8>
                             .map_err(|_| 3u8)?,
                     );
                 }
+                // CANCEL_JOB: ignore it if the job has already finished.
                 4 if frame.id <= last => {
                     if active.as_ref().is_some_and(|job| job.id == frame.id) {
                         if !active.take().unwrap().stop() {
@@ -343,6 +387,8 @@ fn session(w: &mut impl Write, prefs: Result<Preferences, u8>) -> Result<(), u8>
                         }
                     }
                 }
+                // SHUTDOWN: the active search stops when it goes out of
+                // scope.
                 8 => return Ok(()),
                 _ => return Err(1),
             },
@@ -350,6 +396,7 @@ fn session(w: &mut impl Write, prefs: Result<Preferences, u8>) -> Result<(), u8>
             Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => return Err(1),
             Err(RecvTimeoutError::Timeout) => {}
         }
+        // Report the result or the progress of the active search.
         if let Some(job) = active.as_mut() {
             let finished = job.threads.iter().all(JoinHandle::is_finished);
             let winner = *job.winner.lock().map_err(|_| 3u8)?;
@@ -377,6 +424,7 @@ fn session(w: &mut impl Write, prefs: Result<Preferences, u8>) -> Result<(), u8>
     }
 }
 
+// The diagnostic option is separate from the protocol.
 fn main() -> std::process::ExitCode {
     if std::env::args().skip(1).eq(["--list-devices"]) {
         return match opencl::list() {
