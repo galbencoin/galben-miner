@@ -158,9 +158,12 @@ fn platform_devices(api: &Api, platform: Handle) -> Result<Vec<Handle>> {
     Ok(found)
 }
 
+// A GPU and the platform that enumerated it.
+type Device = (Handle, Handle);
+
 // Returns the GPUs of the usable platforms and one error per platform that
 // failed. The device indices are not reliable if there is any error.
-fn devices(api: &Api) -> Result<(Vec<Handle>, Vec<String>)> {
+fn devices(api: &Api) -> Result<(Vec<Device>, Vec<String>)> {
     let mut n = 0;
     unsafe {
         check(
@@ -185,7 +188,7 @@ fn devices(api: &Api) -> Result<(Vec<Handle>, Vec<String>)> {
             Ok(found) if result.len() + found.len() > 4096 => {
                 return Err("Too many OpenCL devices".into());
             }
-            Ok(found) => result.extend(found),
+            Ok(found) => result.extend(found.into_iter().map(|device| (platform, device))),
             Err(e) => errors.push(format!("platform {index}: {e}")),
         }
     }
@@ -199,7 +202,7 @@ fn devices(api: &Api) -> Result<(Vec<Handle>, Vec<String>)> {
 pub fn list() -> Result<()> {
     let api = Api::load(loader::NAME)?;
     let (found, errors) = devices(&api)?;
-    for (index, device) in found.into_iter().enumerate() {
+    for (index, (_, device)) in found.into_iter().enumerate() {
         let mut n = 0;
         unsafe {
             check(
@@ -305,7 +308,7 @@ impl Gpu {
         Err(errors.join("; "))
     }
 
-    fn open(api: Api, device: Handle) -> Result<Self> {
+    fn open(api: Api, (platform, device): Device) -> Result<Self> {
         let mut gpu = Self {
             api,
             context: null_mut(),
@@ -316,9 +319,17 @@ impl Gpu {
             output: null_mut(),
         };
         let mut status = 0;
+        // Without CL_CONTEXT_PLATFORM, the driver chooses the platform.
+        let properties = [0x1084, platform as isize, 0];
         unsafe {
-            gpu.context =
-                (gpu.api.clCreateContext)(null(), 1, &device, None, null_mut(), &mut status);
+            gpu.context = (gpu.api.clCreateContext)(
+                properties.as_ptr(),
+                1,
+                &device,
+                None,
+                null_mut(),
+                &mut status,
+            );
             check(status, "OpenCL context")?;
             gpu.queue = (gpu.api.clCreateCommandQueue)(gpu.context, device, 0, &mut status);
             check(status, "OpenCL queue")?;
@@ -482,7 +493,10 @@ impl Gpu {
                 "OpenCL read",
             )?;
         }
-        if output[count..] != challenge.digest(start) || output[..count].iter().any(|x| *x > 1) {
+        if output[count..] != challenge.digest(start)
+            || (output[0] == 1) != challenge.qualifies(start)
+            || output[..count].iter().any(|x| *x > 1)
+        {
             return Err("OpenCL digest or result mismatch".into());
         }
         output.truncate(count);

@@ -90,8 +90,8 @@ printf '\000\000\000\012\001\001\000\000\000\000\000\000\000\000' | \
 
 The selected device compiles the kernel and verifies protocol vectors
 against CPU before reporting GPU capability. Each batch also compares
-its first digest with CPU, verifies any reported winner on CPU, and Go
-performs independent block validation. The GPU uses byte buffers for
+its first digest and result with CPU, verifies any reported winner on CPU,
+and Go performs independent block validation. The GPU uses byte buffers for
 state, target, nonce and flags, avoiding device byte-order assumptions.
 Cancellation, shutdown and EOF stop dispatching further batches and
 join the current search; an in-flight GPU batch cannot be preempted. If

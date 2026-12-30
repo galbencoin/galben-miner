@@ -306,14 +306,15 @@ mod opencl {
 
     #[test]
     fn search_failures() {
-        for (label, fault, message) in [
-            ("batch", "FAIL_BATCH=4", "OpenCL dispatch failed (-5)"),
-            ("proof", "FALSE_POSITIVE=3", "failed CPU verification"),
+        for (label, fault, target, message) in [
+            ("batch", "FAIL_BATCH=4", 0, "OpenCL dispatch failed (-5)"),
+            ("proof", "FALSE_POSITIVE=3", 0, "failed CPU verification"),
+            ("result", "FALSE_NEGATIVE=3", 255, "result mismatch"),
         ] {
             let driver = Driver::new(label, &[fault]);
             let mut worker = driver.worker(&["--backend", "gpu"]);
             assert_eq!(worker.next(), capability(2));
-            worker.send(NEW_JOB, 1, &challenge(0));
+            worker.send(NEW_JOB, 1, &challenge(target));
             assert_eq!(worker.result(1), (ERROR, 0, vec![3]));
             let (status, _, errors) = worker.wait();
             assert!(!status.success());

@@ -7,9 +7,10 @@
 #include <unistd.h>
 
 /* Faults are fixed at compile time (-D), so each test has its own library.
- * SIM_FALSE_POSITIVE, SIM_FAIL_BATCH and SIM_HANG_BATCH count batches from
- * 1; the self-test uses the first two. SIM_EXTRA_PLATFORM adds a platform
- * before the normal one, with that status and an untouched device count. */
+ * SIM_FALSE_POSITIVE, SIM_FALSE_NEGATIVE, SIM_FAIL_BATCH and SIM_HANG_BATCH
+ * count batches from 1; the self-test uses the first two. A false positive
+ * keeps the first result. SIM_EXTRA_PLATFORM adds a platform before the
+ * normal one, with that status and an untouched device count. */
 #ifndef SIM_USABLE
 #define SIM_USABLE gpu0
 #endif
@@ -27,6 +28,9 @@
 #endif
 #ifndef SIM_FALSE_POSITIVE
 #define SIM_FALSE_POSITIVE 0
+#endif
+#ifndef SIM_FALSE_NEGATIVE
+#define SIM_FALSE_NEGATIVE 0
 #endif
 #ifndef SIM_FAIL_BATCH
 #define SIM_FAIL_BATCH 0
@@ -95,7 +99,11 @@ static handle object(size_t n, int *status) {
 }
 handle clCreateContext(const intptr_t *props, uint n, const handle *device,
     void (*callback)(const char*,const void*,size_t,handle), handle user, int *status) {
-    (void)props; (void)n; (void)callback; (void)user;
+    (void)n; (void)callback; (void)user;
+    if (!props || props[0] != 0x1084 || props[1] != (intptr_t)&platform || props[2]) {
+        *status = -32;
+        return NULL;
+    }
     if (*device != &SIM_USABLE) { *status = -2; return NULL; }
     return object(1,status);
 }
@@ -158,7 +166,8 @@ int clEnqueueNDRangeKernel(handle q, handle k, uint dimensions, const size_t *of
     if (SIM_HANG_BATCH && batches >= SIM_HANG_BATCH) for (blocked=1;;) pause();
     total = *global;
     for (id=0; id<total; ++id) search(s->input->bytes,s->output->bytes);
-    if (SIM_FALSE_POSITIVE && batches >= SIM_FALSE_POSITIVE) memset(s->output->bytes,1,total);
+    if (SIM_FALSE_POSITIVE && batches >= SIM_FALSE_POSITIVE) memset(s->output->bytes+1,1,total-1);
+    if (SIM_FALSE_NEGATIVE && batches >= SIM_FALSE_NEGATIVE) memset(s->output->bytes,0,total);
     return 0;
 }
 int clEnqueueReadBuffer(handle q, handle mem, uint blocking, size_t offset, size_t n,
