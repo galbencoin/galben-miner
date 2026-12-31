@@ -154,6 +154,29 @@ fn job_sequence() {
 }
 
 #[test]
+fn diagnostics_by_level() {
+    for (level, expected) in [
+        ("debug", &["Search started", "Solution found"][..]),
+        ("info", &["Solution found"]),
+        ("warn", &[]),
+    ] {
+        let args = ["--backend", "cpu", "--threads", "1", "--log-level", level];
+        let mut worker = Worker::start(&args, "");
+        assert_eq!(worker.next(), (CAPABILITIES, 0, vec![1]));
+        worker.send(NEW_JOB, 1, &challenge(255));
+        assert_eq!(worker.result(1).0, SOLUTION);
+        worker.send(SHUTDOWN, 0, &[]);
+        let (status, _, errors) = worker.wait();
+        assert!(status.success());
+        assert!(errors.lines().all(|line| line.starts_with("[miner] ")));
+        let found = ["Search started", "Solution found"]
+            .into_iter()
+            .filter(|message| errors.contains(message));
+        assert_eq!(found.collect::<Vec<_>>(), expected, "{errors}");
+    }
+}
+
+#[test]
 fn end_of_input_stops_the_search() {
     let mut worker = cpu();
     worker.send(NEW_JOB, 1, &challenge(0));

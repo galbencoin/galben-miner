@@ -1,9 +1,11 @@
 // Mining worker for the Galben daemon. It reads frames from stdin, searches
 // for a nonce and writes the results to stdout. See MINER-PROTOCOL.md in
 // galben-daemon.
+mod logging;
 mod opencl;
 mod pow;
 
+use logging::{Level, Meter, log};
 use pow::{CHALLENGE_SIZE, Challenge};
 use std::io::{self, Read, Write};
 use std::sync::{
@@ -169,7 +171,7 @@ impl Search {
                 let flags = match gpu.batch(&challenge, start, count) {
                     Ok(flags) => flags,
                     Err(e) => {
-                        eprintln!("OpenCL search failed: {e}");
+                        log!(Error, "OpenCL search failed: {e}");
                         return;
                     }
                 };
@@ -179,7 +181,7 @@ impl Search {
                     // Never trust the device. The CPU repeats the winning
                     // hash.
                     if !challenge.qualifies(nonce) {
-                        eprintln!("OpenCL proof failed CPU verification");
+                        log!(Error, "OpenCL proof failed CPU verification");
                         return;
                     }
                     let mut result = winner.lock().unwrap();
@@ -208,7 +210,7 @@ impl Search {
                 // A thread is blocked in the driver and cannot be joined. Do
                 // not outlive the daemon, and do not run the exit handlers
                 // of that driver: they may wait for the same operation.
-                let _ = writeln!(io::stderr(), "Search did not stop; aborting");
+                log!(Error, "Search did not stop; aborting");
                 std::process::abort();
             }
             thread::sleep(Duration::from_millis(1));
@@ -234,6 +236,7 @@ struct Preferences {
     backend: String,
     threads: usize,
     device: Option<u32>,
+    level: Level,
 }
 
 // Parses the options. The error is the code that will be sent to the daemon.
@@ -242,6 +245,7 @@ fn preferences(args: impl Iterator<Item = String>) -> Result<Preferences, u8> {
     let mut backend = None;
     let mut count = None;
     let mut device = None;
+    let mut level = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--backend" if backend.is_none() => backend = Some(args.next().ok_or(1u8)?),
@@ -254,6 +258,9 @@ fn preferences(args: impl Iterator<Item = String>) -> Result<Preferences, u8> {
                     return Err(1);
                 }
                 device = Some(raw.parse::<u32>().map_err(|_| 1u8)?);
+            }
+            "--log-level" if level.is_none() => {
+                level = Some(Level::parse(&args.next().ok_or(1u8)?).ok_or(1u8)?)
             }
             _ => return Err(1),
         }
@@ -277,6 +284,7 @@ fn preferences(args: impl Iterator<Item = String>) -> Result<Preferences, u8> {
         backend,
         threads,
         device,
+        level: level.unwrap_or(Level::Warn),
     })
 }
 
@@ -304,10 +312,11 @@ impl Backend {
         match select(prefs.device) {
             Ok(gpu) => Ok(Self::Gpu(Arc::new(Mutex::new(gpu)))),
             Err(e) => {
-                eprintln!("OpenCL backend unavailable: {e}");
                 if prefs.backend == "auto" && prefs.device.is_none() {
+                    log!(Warn, "OpenCL backend unavailable: {e}");
                     Ok(Self::Cpu(prefs.threads))
                 } else {
+                    log!(Error, "OpenCL backend unavailable: {e}");
                     Err(2)
                 }
             }
@@ -356,10 +365,17 @@ fn session(w: &mut impl Write, prefs: Result<Preferences, u8>) -> Result<(), u8>
         Ok(Ok(None)) => return Ok(()),
         _ => return Err(1),
     }
+    let opened = Instant::now();
     let backend = Backend::select(prefs?)?;
+    let startup = opened.elapsed().as_millis();
+    match &backend {
+        Backend::Cpu(threads) => log!(Info, "CPU backend selected threads={threads}"),
+        Backend::Gpu(_) => log!(Info, "GPU backend selected startup_ms={startup}"),
+    }
     send(w, 2, 0, &[backend.capability()]).map_err(|_| 3u8)?;
     let mut active: Option<Search> = None;
     let mut last = 0;
+    let mut meter = Meter::new();
     loop {
         // While a search is active, wake up regularly to report its progress.
         let received = if active.is_some() {
@@ -378,13 +394,16 @@ fn session(w: &mut impl Write, prefs: Result<Preferences, u8>) -> Result<(), u8>
                             .start(last, frame.data.as_slice().try_into().unwrap())
                             .map_err(|_| 3u8)?,
                     );
+                    meter.begin(last, &frame.data);
                 }
                 // CANCEL_JOB: ignore it if the job has already finished.
                 4 if frame.id <= last => {
                     if active.as_ref().is_some_and(|job| job.id == frame.id) {
-                        if !active.take().unwrap().stop() {
+                        let mut job = active.take().unwrap();
+                        if !job.stop() {
                             return Err(3);
                         }
+                        meter.cancelled(job.id, job.hashes.load(Ordering::Relaxed));
                     }
                 }
                 // SHUTDOWN: the active search stops when it goes out of
@@ -405,6 +424,7 @@ fn session(w: &mut impl Write, prefs: Result<Preferences, u8>) -> Result<(), u8>
                     return Err(3);
                 }
                 send(w, 5, job.id, &nonce.to_be_bytes()).map_err(|_| 3u8)?;
+                meter.solved(job.id, job.hashes.load(Ordering::Relaxed));
                 active = None;
             } else if finished {
                 // No solution and no search threads left: fail rather than
@@ -418,6 +438,7 @@ fn session(w: &mut impl Write, prefs: Result<Preferences, u8>) -> Result<(), u8>
                     send(w, 6, job.id, &hashes.to_be_bytes()).map_err(|_| 3u8)?;
                     job.report = Instant::now();
                     job.reported = hashes;
+                    meter.progress(job.id, hashes);
                 }
             }
         }
@@ -436,10 +457,17 @@ fn main() -> std::process::ExitCode {
         };
     }
     let prefs = preferences(std::env::args().skip(1));
+    if let Ok(prefs) = &prefs {
+        logging::set_level(prefs.level);
+    }
     let mut w = io::stdout().lock();
     match session(&mut w, prefs) {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(()) => {
+            log!(Info, "Session closed");
+            std::process::ExitCode::SUCCESS
+        }
         Err(code) => {
+            log!(Info, "Session failed code={code}");
             let _ = send(&mut w, 7, 0, &[code]);
             std::process::ExitCode::FAILURE
         }
@@ -501,6 +529,10 @@ mod tests {
         assert_eq!(parse(&["--device", "-1"]), Err(1));
         assert_eq!(parse(&["--device", "4294967296"]), Err(1));
         assert_eq!(parse(&["--device", "0"]).unwrap().device, Some(0));
+        assert_eq!(parse(&[]).unwrap().level, Level::Warn);
+        assert_eq!(parse(&["--log-level", "info"]).unwrap().level, Level::Info);
+        assert_eq!(parse(&["--log-level", "unknown"]), Err(1));
+        assert_eq!(parse(&["--log-level"]), Err(1));
         let missing = |_| Err("no device".into());
         assert_eq!(
             Backend::select_with(parse(&[]).unwrap(), missing)

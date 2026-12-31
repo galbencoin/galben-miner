@@ -66,6 +66,7 @@ search:  Challenge::new absorbs the fixed 2,880 bytes once
 | `src/main.rs` | Protocol, options, searches and fallback to CPU |
 | `src/pow.rs` | SHA3-512 with a precomputed prefix, and the target comparison |
 | `src/opencl.rs` | Device selection, kernel compilation, batches and self-test |
+| `src/logging.rs` | Diagnostic levels, messages and progress of the search |
 | `src/search.cl` | Kernel that tests one nonce per work item |
 
 The process opens no network port.
@@ -133,6 +134,14 @@ them, send a single HELLO frame to the worker:
 printf '\000\000\000\012\001\001\000\000\000\000\000\000\000\000' | \
   ./target/release/galben-miner --backend gpu >/dev/null
 ```
+
+Every diagnostic on stderr starts with `[miner]`, except the output of
+`--list-devices`. `--log-level` accepts `error`, `warn` (the default), `info`
+and `debug`. Info adds the selected backend, the solutions and the progress of
+the search every 10 seconds, and debug adds each job and the steps of the
+OpenCL startup. `effort_percent` compares the attempts since the last solution
+with the average that one needs, so it can exceed 100. galbend does not set
+this option.
 
 The selected device compiles the kernel and verifies protocol vectors
 against CPU before reporting GPU capability. Each batch also compares

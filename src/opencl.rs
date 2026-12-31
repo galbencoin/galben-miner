@@ -1,5 +1,6 @@
 // OpenCL 1.2 is loaded at runtime. CPU-only systems need no OpenCL SDK or
 // Rust dependencies. Handles and buffers are exclusively owned by Gpu.
+use crate::logging::log;
 use crate::pow::{CHALLENGE_SIZE, Challenge};
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::ptr::{null, null_mut};
@@ -311,15 +312,17 @@ impl Gpu {
             let device = *found
                 .get(index as usize)
                 .ok_or("Requested OpenCL GPU device does not exist")?;
+            log!(Debug, "Initializing OpenCL device index={index}");
             return Self::open(api, device).map_err(|e| format!("GPU {index}: {e}"));
         }
         // Try compatible devices in enumeration order; no CPU device is
         // ever enumerated as a GPU. Failed initializations release handles.
         for (index, device) in found.into_iter().enumerate() {
+            log!(Debug, "Initializing OpenCL device index={index}");
             match Self::open(Api::load(loader_name)?, device) {
                 Ok(gpu) => {
                     if !errors.is_empty() {
-                        eprintln!("OpenCL skipped: {}", errors.join("; "));
+                        log!(Warn, "OpenCL skipped: {}", errors.join("; "));
                     }
                     return Ok(gpu);
                 }
@@ -367,6 +370,7 @@ impl Gpu {
                 &mut status,
             );
             check(status, "OpenCL program")?;
+            log!(Debug, "Compiling the OpenCL kernel");
             check(
                 (gpu.api.clBuildProgram)(
                     gpu.program,
@@ -406,6 +410,7 @@ impl Gpu {
                 "OpenCL output argument",
             )?;
         }
+        log!(Debug, "Testing the OpenCL kernel");
         gpu.self_test()?;
         Ok(gpu)
     }
@@ -585,6 +590,7 @@ mod tests {
                 backend: "gpu".into(),
                 threads: 2,
                 device: Some(0),
+                level: crate::logging::Level::Warn,
             },
             |i| Gpu::select_from(name, i),
         )
