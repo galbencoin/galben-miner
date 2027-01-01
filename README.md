@@ -19,6 +19,29 @@ cargo test --offline --locked --release
 cargo build --offline --locked --release
 ```
 
+### Windows build
+
+To generate the Windows executable, build on Windows with the 64-bit MSVC
+target. Install Rust 1.101 or later and Visual Studio Build Tools with the
+**Desktop development with C++** workload and a Windows SDK.
+
+Run these commands in PowerShell from the project directory:
+
+```powershell
+rustup target add x86_64-pc-windows-msvc
+cargo build --offline --locked --release --target x86_64-pc-windows-msvc
+```
+
+The executable is generated at:
+
+```text
+target\x86_64-pc-windows-msvc\release\galben-miner.exe
+```
+
+For GPU mining, install a compatible vendor driver providing the system
+`OpenCL.dll` runtime. CPU mining does not require OpenCL.
+
+
 The executable is `target/release/galben-miner` (or the equivalent
 location under `CARGO_TARGET_DIR`). Start it via galbend, not as an
 interactive program:
