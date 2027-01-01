@@ -28,8 +28,8 @@ target. Install Rust 1.101 or later and Visual Studio Build Tools with the
 Run these commands in PowerShell from the project directory:
 
 ```powershell
-rustup target add x86_64-pc-windows-msvc
-cargo build --offline --locked --release --target x86_64-pc-windows-msvc
+rustup target add x86_64-pc-windows-gnu
+cargo build --offline --locked --release --target x86_64-pc-windows-gnu
 ```
 
 The executable is generated at:
